@@ -1,0 +1,6 @@
+.env
+*.exe
+!tools/yt-dlp/windows/yt-dlp.exe
+*.test
+/bin/
+/tmp/
