@@ -22,8 +22,10 @@ import (
 
 const (
 	defaultMaxAudioMB            = 49
+	defaultTelegramPartMB        = 45
 	defaultDownloadTimeout       = 30 * time.Minute
 	defaultMaxConcurrentDownload = 2
+	defaultQueueSize             = 100
 )
 
 var urlPattern = regexp.MustCompile(`https?://[^\s<>"']+`)
@@ -33,8 +35,21 @@ type config struct {
 	ytdlpPath              string
 	ffmpegPath             string
 	maxAudioBytes          int64
+	telegramPartBytes      int64
 	downloadTimeout        time.Duration
 	maxConcurrentDownloads int
+	queueSize              int
+}
+
+type downloadJob struct {
+	message  *tgbotapi.Message
+	videoURL string
+}
+
+type processingQueue struct {
+	jobs    chan downloadJob
+	mu      sync.Mutex
+	waiting int
 }
 
 func main() {
@@ -66,7 +81,10 @@ func main() {
 	log.Printf("bot authorized as @%s", bot.Self.UserName)
 
 	updates := bot.GetUpdatesChan(tgbotapi.NewUpdate(0))
-	downloads := make(chan struct{}, cfg.maxConcurrentDownloads)
+	queue := newProcessingQueue(cfg.queueSize)
+	for workerID := 1; workerID <= cfg.maxConcurrentDownloads; workerID++ {
+		go runWorker(workerID, bot, cfg, queue)
+	}
 
 	for update := range updates {
 		if update.Message == nil {
@@ -85,11 +103,16 @@ func main() {
 			continue
 		}
 
-		downloads <- struct{}{}
-		go func(message *tgbotapi.Message, videoURL string) {
-			defer func() { <-downloads }()
-			handleVideo(bot, cfg, message, videoURL)
-		}(message, videoURL)
+		position, ok := queue.Enqueue(downloadJob{
+			message:  message,
+			videoURL: videoURL,
+		})
+		if !ok {
+			sendText(bot, message.Chat.ID, "Очередь обработки заполнена. Попробуйте отправить ссылку позже.")
+			continue
+		}
+
+		sendText(bot, message.Chat.ID, fmt.Sprintf("Добавлено в очередь. Позиция ожидания: %d.", position))
 	}
 }
 
@@ -107,6 +130,14 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("MAX_AUDIO_MB must be positive")
 	}
 
+	telegramPartMB, err := envInt("TELEGRAM_PART_MB", defaultTelegramPartMB)
+	if err != nil {
+		return config{}, err
+	}
+	if telegramPartMB <= 0 {
+		return config{}, errors.New("TELEGRAM_PART_MB must be positive")
+	}
+
 	timeout, err := envDuration("DOWNLOAD_TIMEOUT", defaultDownloadTimeout)
 	if err != nil {
 		return config{}, err
@@ -120,6 +151,14 @@ func loadConfig() (config, error) {
 		return config{}, errors.New("MAX_CONCURRENT_DOWNLOADS must be positive")
 	}
 
+	queueSize, err := envInt("QUEUE_SIZE", defaultQueueSize)
+	if err != nil {
+		return config{}, err
+	}
+	if queueSize <= 0 {
+		return config{}, errors.New("QUEUE_SIZE must be positive")
+	}
+
 	ytdlpPath := strings.TrimSpace(os.Getenv("YTDLP_PATH"))
 	if ytdlpPath == "" {
 		ytdlpPath = defaultYTDLPPath()
@@ -130,9 +169,52 @@ func loadConfig() (config, error) {
 		ytdlpPath:              ytdlpPath,
 		ffmpegPath:             strings.TrimSpace(os.Getenv("FFMPEG_PATH")),
 		maxAudioBytes:          int64(maxAudioMB) * 1024 * 1024,
+		telegramPartBytes:      int64(telegramPartMB) * 1024 * 1024,
 		downloadTimeout:        timeout,
 		maxConcurrentDownloads: maxConcurrent,
+		queueSize:              queueSize,
 	}, nil
+}
+
+func newProcessingQueue(size int) *processingQueue {
+	return &processingQueue{
+		jobs: make(chan downloadJob, size),
+	}
+}
+
+func (q *processingQueue) Enqueue(job downloadJob) (int, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.waiting >= cap(q.jobs) {
+		return 0, false
+	}
+
+	q.waiting++
+	position := q.waiting
+	q.jobs <- job
+	return position, true
+}
+
+func (q *processingQueue) Jobs() <-chan downloadJob {
+	return q.jobs
+}
+
+func (q *processingQueue) MarkStarted() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.waiting > 0 {
+		q.waiting--
+	}
+}
+
+func runWorker(workerID int, bot *tgbotapi.BotAPI, cfg config, queue *processingQueue) {
+	for job := range queue.Jobs() {
+		queue.MarkStarted()
+		log.Printf("worker=%d started chat=%d url=%q", workerID, job.message.Chat.ID, job.videoURL)
+		handleVideo(bot, cfg, job.message, job.videoURL)
+	}
 }
 
 func defaultYTDLPPath() string {
@@ -141,7 +223,11 @@ func defaultYTDLPPath() string {
 		localPath += ".exe"
 	}
 	if fileExists(localPath) {
-		return localPath
+		absolutePath, err := filepath.Abs(localPath)
+		if err != nil {
+			return localPath
+		}
+		return absolutePath
 	}
 	return "yt-dlp"
 }
@@ -272,13 +358,40 @@ func handleVideo(bot *tgbotapi.BotAPI, cfg config, message *tgbotapi.Message, vi
 		return
 	}
 	if info.Size() > cfg.maxAudioBytes {
-		sendText(bot, message.Chat.ID, fmt.Sprintf("MP3 получился слишком большим: %.1f МБ. Лимит сейчас %.1f МБ.", float64(info.Size())/1024/1024, float64(cfg.maxAudioBytes)/1024/1024))
+		sendText(bot, message.Chat.ID, fmt.Sprintf("MP3 получился слишком большим: %.1f МБ. Лимит обработки сейчас %.1f МБ.", bytesToMiB(info.Size()), bytesToMiB(cfg.maxAudioBytes)))
 		return
 	}
 
-	if err := sendMP3ToChat(bot, message, audioPath); err != nil {
-		log.Printf("send mp3 failed for chat=%d path=%q: %v", message.Chat.ID, audioPath, err)
-		sendText(bot, message.Chat.ID, "MP3 создан, но Telegram не принял файл.")
+	if info.Size() <= cfg.telegramPartBytes {
+		if err := sendMP3ToChat(bot, message, audioPath, "Готово."); err != nil {
+			log.Printf("send mp3 failed for chat=%d path=%q: %v", message.Chat.ID, audioPath, err)
+			if isTooLargeTelegramError(err) {
+				sendText(bot, message.Chat.ID, "Telegram отклонил файл из-за размера. Разбиваю MP3 на части.")
+			} else {
+				sendText(bot, message.Chat.ID, "MP3 создан, но Telegram не принял файл.")
+				return
+			}
+		} else {
+			return
+		}
+	} else {
+		sendText(bot, message.Chat.ID, fmt.Sprintf("MP3 получился %.1f МБ. Разбиваю на части до %.1f МБ и загружаю по очереди.", bytesToMiB(info.Size()), bytesToMiB(cfg.telegramPartBytes)))
+	}
+
+	parts, err := splitMP3(ctx, cfg, audioPath, info.Size())
+	if err != nil {
+		log.Printf("split mp3 failed for chat=%d path=%q: %v", message.Chat.ID, audioPath, err)
+		sendText(bot, message.Chat.ID, "MP3 создан, но не удалось разбить его на части для Telegram.")
+		return
+	}
+
+	for i, partPath := range parts {
+		caption := fmt.Sprintf("Готово. Часть %d/%d.", i+1, len(parts))
+		if err := sendMP3ToChat(bot, message, partPath, caption); err != nil {
+			log.Printf("send mp3 part failed for chat=%d path=%q part=%d/%d: %v", message.Chat.ID, partPath, i+1, len(parts), err)
+			sendText(bot, message.Chat.ID, fmt.Sprintf("Не удалось отправить часть %d/%d.", i+1, len(parts)))
+			return
+		}
 	}
 }
 
@@ -331,6 +444,141 @@ func downloadMP3(ctx context.Context, cfg config, videoURL string) (string, func
 	}
 
 	return matches[0], cleanup, nil
+}
+
+func splitMP3(ctx context.Context, cfg config, audioPath string, audioSize int64) ([]string, error) {
+	duration, err := probeDuration(ctx, cfg, audioPath)
+	if err != nil {
+		return nil, err
+	}
+
+	segmentSeconds := int(duration.Seconds() * float64(cfg.telegramPartBytes) / float64(audioSize) * 0.85)
+	if segmentSeconds < 30 {
+		segmentSeconds = 30
+	}
+
+	partsDir := filepath.Join(filepath.Dir(audioPath), "parts")
+	for attempt := 1; attempt <= 8; attempt++ {
+		if err := os.RemoveAll(partsDir); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(partsDir, 0755); err != nil {
+			return nil, err
+		}
+
+		outputPattern := filepath.Join(partsDir, "audio_part_%03d.mp3")
+		args := []string{
+			"-hide_banner",
+			"-loglevel", "error",
+			"-y",
+			"-i", audioPath,
+			"-map", "0:a:0",
+			"-c", "copy",
+			"-f", "segment",
+			"-segment_time", strconv.Itoa(segmentSeconds),
+			"-reset_timestamps", "1",
+			outputPattern,
+		}
+
+		cmd := exec.CommandContext(ctx, ffmpegCommand(cfg), args...)
+		output, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("split timed out: %w", ctx.Err())
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ffmpeg split failed: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+
+		parts, err := filepath.Glob(filepath.Join(partsDir, "*.mp3"))
+		if err != nil {
+			return nil, err
+		}
+		if len(parts) == 0 {
+			return nil, errors.New("ffmpeg did not create mp3 parts")
+		}
+
+		allFit := true
+		for _, part := range parts {
+			info, err := os.Stat(part)
+			if err != nil {
+				return nil, err
+			}
+			if info.Size() > cfg.telegramPartBytes {
+				allFit = false
+				break
+			}
+		}
+		if allFit {
+			return parts, nil
+		}
+
+		segmentSeconds = maxInt(10, segmentSeconds/2)
+	}
+
+	return nil, fmt.Errorf("could not split mp3 into parts under %.1f MiB", bytesToMiB(cfg.telegramPartBytes))
+}
+
+func probeDuration(ctx context.Context, cfg config, audioPath string) (time.Duration, error) {
+	args := []string{
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		audioPath,
+	}
+
+	cmd := exec.CommandContext(ctx, ffprobeCommand(cfg), args...)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return 0, fmt.Errorf("ffprobe timed out: %w", ctx.Err())
+	}
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe failed: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(output)), 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse duration: %w", err)
+	}
+	if seconds <= 0 {
+		return 0, errors.New("ffprobe returned non-positive duration")
+	}
+
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
+func ffmpegCommand(cfg config) string {
+	if cfg.ffmpegPath != "" {
+		return cfg.ffmpegPath
+	}
+	return "ffmpeg"
+}
+
+func ffprobeCommand(cfg config) string {
+	if cfg.ffmpegPath == "" {
+		return "ffprobe"
+	}
+
+	dir := filepath.Dir(cfg.ffmpegPath)
+	name := "ffprobe"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	candidate := filepath.Join(dir, name)
+	if fileExists(candidate) {
+		return candidate
+	}
+	return "ffprobe"
+}
+
+func bytesToMiB(size int64) float64 {
+	return float64(size) / 1024 / 1024
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func extractYouTubeURL(text string) (string, bool) {
@@ -387,23 +635,33 @@ func startChatActionLoop(bot *tgbotapi.BotAPI, chatID int64, action string) func
 	}
 }
 
-func sendMP3ToChat(bot *tgbotapi.BotAPI, message *tgbotapi.Message, audioPath string) error {
+func isTooLargeTelegramError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "request entity too large")
+}
+
+func sendMP3ToChat(bot *tgbotapi.BotAPI, message *tgbotapi.Message, audioPath string, caption string) error {
 	title := strings.TrimSuffix(filepath.Base(audioPath), filepath.Ext(audioPath))
 
 	audio := tgbotapi.NewAudio(message.Chat.ID, tgbotapi.FilePath(audioPath))
 	audio.ReplyToMessageID = message.MessageID
 	audio.Title = title
-	audio.Caption = "Готово."
+	audio.Caption = caption
 
 	if _, err := bot.Send(audio); err == nil {
 		return nil
 	} else {
 		log.Printf("send audio failed for chat=%d path=%q: %v", message.Chat.ID, audioPath, err)
+		if isTooLargeTelegramError(err) {
+			return err
+		}
 	}
 
 	document := tgbotapi.NewDocument(message.Chat.ID, tgbotapi.FilePath(audioPath))
 	document.ReplyToMessageID = message.MessageID
-	document.Caption = "Готово. Telegram не принял MP3 как audio, отправляю файлом."
+	document.Caption = caption
 
 	if _, err := bot.Send(document); err != nil {
 		return err
