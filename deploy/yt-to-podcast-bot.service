@@ -1,0 +1,24 @@
+[Unit]
+Description=YouTube to Telegram MP3 Bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=yt-podcast
+Group=yt-podcast
+WorkingDirectory=/opt/yt-to-podcast-bot
+EnvironmentFile=/opt/yt-to-podcast-bot/.env
+Environment=HOME=/var/lib/yt-to-podcast-bot
+ExecStart=/opt/yt-to-podcast-bot/bin/yt-to-podcast-bot
+Restart=on-failure
+RestartSec=5
+StateDirectory=yt-to-podcast-bot
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

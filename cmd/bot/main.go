@@ -87,11 +87,14 @@ func main() {
 	}
 
 	for update := range updates {
-		if update.Message == nil {
+		message := update.Message
+		if message == nil {
+			message = update.ChannelPost
+		}
+		if message == nil {
 			continue
 		}
 
-		message := update.Message
 		if message.IsCommand() {
 			handleCommand(bot, message)
 			continue
@@ -321,6 +324,13 @@ func ensureExecutable(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0111 != 0 {
+		return nil
+	}
 	return os.Chmod(path, 0755)
 }
 
@@ -334,14 +344,16 @@ func handleCommand(bot *tgbotapi.BotAPI, message *tgbotapi.Message) {
 }
 
 func handleVideo(bot *tgbotapi.BotAPI, cfg config, message *tgbotapi.Message, videoURL string) {
-	sendText(bot, message.Chat.ID, "Скачиваю и конвертирую аудио в MP3. Это может занять несколько минут.")
+	progress, finishProgress := startJobProgress(bot, message.Chat.ID)
+	result := "Обработка завершилась с ошибкой"
+	defer func() { finishProgress(result) }()
 	stopChatAction := startChatActionLoop(bot, message.Chat.ID, "upload_audio")
 	defer stopChatAction()
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.downloadTimeout)
 	defer cancel()
 
-	audioPath, cleanup, err := downloadMP3(ctx, cfg, videoURL)
+	audioPath, cleanup, err := downloadMP3(ctx, cfg, videoURL, progress)
 	if cleanup != nil {
 		defer cleanup()
 	}
@@ -363,6 +375,7 @@ func handleVideo(bot *tgbotapi.BotAPI, cfg config, message *tgbotapi.Message, vi
 	}
 
 	if info.Size() <= cfg.telegramPartBytes {
+		progress.set("Отправляю MP3 в Telegram", -1)
 		if err := sendMP3ToChat(bot, message, audioPath, "Готово."); err != nil {
 			log.Printf("send mp3 failed for chat=%d path=%q: %v", message.Chat.ID, audioPath, err)
 			if isTooLargeTelegramError(err) {
@@ -372,12 +385,14 @@ func handleVideo(bot *tgbotapi.BotAPI, cfg config, message *tgbotapi.Message, vi
 				return
 			}
 		} else {
+			result = "Готово. MP3 отправлен"
 			return
 		}
 	} else {
 		sendText(bot, message.Chat.ID, fmt.Sprintf("MP3 получился %.1f МБ. Разбиваю на части до %.1f МБ и загружаю по очереди.", bytesToMiB(info.Size()), bytesToMiB(cfg.telegramPartBytes)))
 	}
 
+	progress.set("Разбиваю MP3 на части", -1)
 	parts, err := splitMP3(ctx, cfg, audioPath, info.Size())
 	if err != nil {
 		log.Printf("split mp3 failed for chat=%d path=%q: %v", message.Chat.ID, audioPath, err)
@@ -386,6 +401,7 @@ func handleVideo(bot *tgbotapi.BotAPI, cfg config, message *tgbotapi.Message, vi
 	}
 
 	for i, partPath := range parts {
+		progress.set(fmt.Sprintf("Отправляю часть %d/%d в Telegram", i+1, len(parts)), -1)
 		caption := fmt.Sprintf("Готово. Часть %d/%d.", i+1, len(parts))
 		if err := sendMP3ToChat(bot, message, partPath, caption); err != nil {
 			log.Printf("send mp3 part failed for chat=%d path=%q part=%d/%d: %v", message.Chat.ID, partPath, i+1, len(parts), err)
@@ -393,9 +409,10 @@ func handleVideo(bot *tgbotapi.BotAPI, cfg config, message *tgbotapi.Message, vi
 			return
 		}
 	}
+	result = fmt.Sprintf("Готово. Отправлено частей: %d", len(parts))
 }
 
-func downloadMP3(ctx context.Context, cfg config, videoURL string) (string, func(), error) {
+func downloadMP3(ctx context.Context, cfg config, videoURL string, progress *jobProgress) (string, func(), error) {
 	workDir, err := os.MkdirTemp("", "yt-to-podcast-*")
 	if err != nil {
 		return "", nil, err
@@ -406,13 +423,12 @@ func downloadMP3(ctx context.Context, cfg config, videoURL string) (string, func
 		}
 	}
 
-	outputTemplate := filepath.Join(workDir, "audio.%(ext)s")
+	outputTemplate := filepath.Join(workDir, "source.%(ext)s")
 	args := []string{
 		"--no-playlist",
-		"--no-progress",
-		"--extract-audio",
-		"--audio-format", "mp3",
-		"--audio-quality", "0",
+		"--newline", "--progress",
+		"--progress-template", "download:BOT_DOWNLOAD:%(progress._percent_str)s",
+		"--format", "bestaudio",
 		"--output", outputTemplate,
 	}
 
@@ -423,27 +439,51 @@ func downloadMP3(ctx context.Context, cfg config, videoURL string) (string, func
 
 	cmd := exec.CommandContext(ctx, cfg.ytdlpPath, args...)
 	cmd.Dir = workDir
-	output, err := cmd.CombinedOutput()
+	err = runProgressCommand(cmd, func(line string) {
+		if percent, ok := downloadPercent(line); ok {
+			progress.set("Скачиваю аудио", percent)
+		}
+	})
 	if ctx.Err() != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("download timed out after %s", cfg.downloadTimeout)
 	}
 	if err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("yt-dlp failed: %w: %s", err, strings.TrimSpace(string(output)))
+		return "", nil, fmt.Errorf("yt-dlp failed: %w", err)
 	}
 
-	matches, err := filepath.Glob(filepath.Join(workDir, "*.mp3"))
+	matches, err := filepath.Glob(filepath.Join(workDir, "source.*"))
 	if err != nil {
 		cleanup()
 		return "", nil, err
 	}
-	if len(matches) == 0 {
+	if len(matches) != 1 {
 		cleanup()
-		return "", nil, errors.New("yt-dlp did not create an mp3 file")
+		return "", nil, errors.New("yt-dlp did not create a single audio file")
 	}
 
-	return matches[0], cleanup, nil
+	progress.set("Конвертирую в MP3", -1)
+	duration, err := probeDuration(ctx, cfg, matches[0])
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	audioPath := filepath.Join(workDir, "audio.mp3")
+	cmd = exec.CommandContext(ctx, ffmpegCommand(cfg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", matches[0], "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "0", "-progress", "pipe:1", "-nostats", audioPath)
+	err = runProgressCommand(cmd, func(line string) {
+		if percent, ok := conversionPercent(line, duration); ok {
+			progress.set("Конвертирую в MP3", percent)
+		}
+	})
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("ffmpeg conversion failed: %w", err)
+	}
+	if err := os.Remove(matches[0]); err != nil {
+		log.Printf("source cleanup failed: %v", err)
+	}
+	return audioPath, cleanup, nil
 }
 
 func splitMP3(ctx context.Context, cfg config, audioPath string, audioSize int64) ([]string, error) {
@@ -646,7 +686,9 @@ func sendMP3ToChat(bot *tgbotapi.BotAPI, message *tgbotapi.Message, audioPath st
 	title := strings.TrimSuffix(filepath.Base(audioPath), filepath.Ext(audioPath))
 
 	audio := tgbotapi.NewAudio(message.Chat.ID, tgbotapi.FilePath(audioPath))
-	audio.ReplyToMessageID = message.MessageID
+	if !message.Chat.IsChannel() {
+		audio.ReplyToMessageID = message.MessageID
+	}
 	audio.Title = title
 	audio.Caption = caption
 
@@ -660,7 +702,9 @@ func sendMP3ToChat(bot *tgbotapi.BotAPI, message *tgbotapi.Message, audioPath st
 	}
 
 	document := tgbotapi.NewDocument(message.Chat.ID, tgbotapi.FilePath(audioPath))
-	document.ReplyToMessageID = message.MessageID
+	if !message.Chat.IsChannel() {
+		document.ReplyToMessageID = message.MessageID
+	}
 	document.Caption = caption
 
 	if _, err := bot.Send(document); err != nil {
